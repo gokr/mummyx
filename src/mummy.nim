@@ -201,10 +201,11 @@ type
     workerThreads: seq[Thread[Server]]
     taskpool: Taskpool
     serving: Atomic[bool]
+    isWaitingInSelect: Atomic[bool]  # Track if main loop is blocked in selectInto
     destroyCalled: bool
     socket: SocketHandle
     selector: Selector[DataEntry]
-    responseQueued, sendQueued, shutdown: SelectEvent
+    responseQueued, sendQueued, shutdown, pendingClosesEvent: SelectEvent
     clientSockets: HashSet[SocketHandle]
     taskQueueLock: Lock
     taskQueueCond: Cond
@@ -216,6 +217,9 @@ type
     websocketClaimed: Table[WebSocket, bool]
     websocketQueues: Table[WebSocket, Deque[WebSocketUpdate]]
     websocketQueuesLock: Lock
+    # SSE close support - lock-protected list for pending socket closes
+    pendingCloses: seq[SocketHandle]
+    pendingClosesLock: Lock
     # Upload support
     uploadManager: UploadManager
     uploadManagerLock: Lock
@@ -728,6 +732,13 @@ proc close*(connection: var SSEConnection) {.raises: [], gcsafe.} =
     queueWasEmpty = connection.server.responseQueue.len == 0
     connection.server.responseQueue.addLast(move buffer)
   
+  # Add socket to pending closes list and trigger events
+  withLock server.pendingClosesLock:
+    server.pendingCloses.add(connection.clientSocket)
+
+  # Trigger pendingClosesEvent to wake up the main loop
+  # Also trigger responseQueued if the queue was empty to ensure the close buffer is processed
+  connection.server.trigger(connection.server.pendingClosesEvent)
   if queueWasEmpty:
     connection.server.trigger(connection.server.responseQueued)
 
@@ -1468,6 +1479,7 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
     deinitLock(server.responseQueueLock)
     deinitLock(server.sendQueueLock)
     deinitLock(server.websocketQueuesLock)
+    deinitLock(server.pendingClosesLock)
     if server.enableUploads:
       deinitLock(server.uploadManagerLock)
     try:
@@ -1480,6 +1492,10 @@ proc destroy(server: Server, joinThreads: bool) {.raises: [].} =
       discard # Ignore
     try:
       server.shutdown.close()
+    except:
+      discard # Ignore
+    try:
+      server.pendingClosesEvent.close()
     except:
       discard # Ignore
     `=destroy`(server[])
@@ -1503,10 +1519,18 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
     encodedResponses.setLen(0)
     encodedFrames.setLen(0)
 
+    # Mark that we're about to wait in selectInto - this signals to close()
+    # that it's safe to trigger the responseQueued event
+    server.isWaitingInSelect.store(true)
     let readyCount = server.selector.selectInto(-1, readyKeys)
 
+    # We're done with selectInto - mark that we're now processing events
+    # This is done BEFORE we process pending closes to prevent trigger()
+    # from being called during a critical section
+    server.isWaitingInSelect.store(false)
+
     # Collapse these events into simple flags
-    var responseQueuedTriggered, sendQueuedTriggered, shutdownTriggered: bool
+    var responseQueuedTriggered, sendQueuedTriggered, shutdownTriggered, pendingClosesTriggered: bool
     for i in 0 ..< readyCount:
       let readyKey = readyKeys[i]
       if User in readyKey.events:
@@ -1515,10 +1539,10 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
           responseQueuedTriggered = true
         if eventDataEntry.event == server.sendQueued:
           sendQueuedTriggered = true
-        elif eventDataEntry.event == server.shutdown:
+        if eventDataEntry.event == server.shutdown:
           shutdownTriggered = true
-        else:
-          discard
+        if eventDataEntry.event == server.pendingClosesEvent:
+          pendingClosesTriggered = true
 
     if responseQueuedTriggered:
       # If we have responses queued move them to the outgoing buffer queue of
@@ -1604,6 +1628,21 @@ proc loopForever(server: Server) {.raises: [OSError, IOSelectorsException].} =
             server.log(DebugLevel, "Dropped message to disconnected client")
         else:
           server.log(DebugLevel, "Dropped message to disconnected client")
+
+    # Process pending closes from the lock-protected list
+    # These are sockets that need to be closed from worker threads
+    # We process them AFTER response/send queues to ensure close frames are sent first
+    if pendingClosesTriggered:
+      withLock server.pendingClosesLock:
+        for socket in server.pendingCloses:
+          if socket in server.selector:
+            try:
+              server.selector.unregister(socket)
+            except:
+              server.log(DebugLevel, "Error unregistering client socket")
+            socket.close()
+            server.clientSockets.excl(socket)
+        server.pendingCloses.setLen(0)
 
     if shutdownTriggered:
       server.destroy(true)
@@ -1913,6 +1952,7 @@ proc newServer*(
     result.responseQueued = newSelectEvent()
     result.sendQueued = newSelectEvent()
     result.shutdown = newSelectEvent()
+    result.pendingClosesEvent = newSelectEvent()
 
     result.selector = newSelector[DataEntry]()
 
@@ -1928,11 +1968,16 @@ proc newServer*(
     shutdownData.event = result.shutdown
     result.selector.registerEvent(result.shutdown, shutdownData)
 
+    let pendingClosesData = DataEntry(kind: EventEntry)
+    pendingClosesData.event = result.pendingClosesEvent
+    result.selector.registerEvent(result.pendingClosesEvent, pendingClosesData)
+
     initLock(result.taskQueueLock)
     initCond(result.taskQueueCond)
     initLock(result.responseQueueLock)
     initLock(result.sendQueueLock)
     initLock(result.websocketQueuesLock)
+    initLock(result.pendingClosesLock)
     
     # Initialize upload support
     result.enableUploads = enableUploads
