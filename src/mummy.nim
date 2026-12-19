@@ -632,10 +632,12 @@ proc upgradeToWebSocket*(
 
 proc respondSSE*(
   request: Request,
-  headers: sink HttpHeaders = emptyHttpHeaders()
+  headers: sink HttpHeaders = emptyHttpHeaders(),
+  setCorsHeaders: bool = true
 ): SSEConnection {.raises: [MummyError], gcsafe.} =
   ## Starts a Server-Sent Events (SSE) response for real-time streaming.
   ## Sets appropriate SSE headers and keeps the connection open.
+  ## Set `setCorsHeaders = false` to manage CORS headers explicitly.
   ## Returns an SSEConnection that can be used to send events.
   
   if request.responded:
@@ -648,8 +650,9 @@ proc respondSSE*(
   headers["Content-Type"] = "text/event-stream"
   headers["Cache-Control"] = "no-cache"
   headers["Connection"] = "keep-alive"
-  headers["Access-Control-Allow-Origin"] = "*"
-  headers["Access-Control-Allow-Headers"] = "Cache-Control"
+  if setCorsHeaders:
+    headers["Access-Control-Allow-Origin"] = "*"
+    headers["Access-Control-Allow-Headers"] = "Cache-Control"
   
   # Create SSE connection object
   result = SSEConnection(
